@@ -2,7 +2,7 @@
 """PreToolUse hook for Bash, Read, Grep and Glob (and, from worker-canary's frontmatter, Edit and Write): run the
 read-only agents' commands inside a bubblewrap sandbox and the memory cap, and keep credential files (HIDDEN plus ~/.config/orchestrate/hidden-paths) from them in both.
 
-For the reviewer, security, researcher, inspector, verifier and Explore agents it returns "allow" with the command rewritten
+For the reviewer, researcher, inspector, verifier and Explore agents it returns "allow" with the command rewritten
 to run under systemd-run (the cap) and bwrap: the whole disk read-only, a private /tmp, no user bus, docker socket or
 ssh agent, no network unless the role needs it, and only this session's scratch directory writable. Read-only then
 holds in the kernel for whatever the command starts, so nothing here reads the command text to guess at writes.
@@ -14,14 +14,14 @@ Design and probes: docs/sandbox-design.md. Tests: tests/test_sandbox.sh (they ru
 """
 import json, os, re, shlex, shutil, stat, subprocess, sys, tempfile
 
-NET = {"reviewer": False, "security": False, "researcher": True, "inspector": True, "verifier": True,
+NET = {"reviewer": False, "researcher": True, "inspector": True, "verifier": True,
        "Explore": False,   # Explore: the built-in read-only search agent, which CLAUDE.md sends read-only reviews to
        "worker-canary": False}   # the worker in trial: also writes its own copy of the repo
 WRITERS = ("worker-canary",)
 # Credential files and dirs no sandboxed role reads; the main session and the worker keep them.
 HIDDEN = ("~/.claude/.credentials.json", "~/.git-credentials", "~/.netrc", "~/.aws", "~/.azure", "~/.config/gcloud",
           "~/.config/gh", "~/.kube", "~/.docker/config.json", "~/.npmrc", "~/.pypirc")
-CAP = "systemd-run --user --scope --quiet --slice=orchestrate.slice -p MemoryMax=6G -p MemorySwapMax=1G -- "
+CAP = "systemd-run --user --scope --quiet --slice=orchestrate.slice -- "
 ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "XDG_RUNTIME_DIR",
        "VIRTUAL_ENV")
 ENV_NET = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE",

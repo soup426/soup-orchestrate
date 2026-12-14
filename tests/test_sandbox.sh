@@ -4,30 +4,33 @@
 # Needs bubblewrap with user namespaces; without it the suite prints SKIP and passes (CI sets REQUIRE_SANDBOX=1, which turns the skip into a failure).
 H=${1:-$(cd "$(dirname "$0")/.." && pwd)/hooks/sandbox_wrap.py}
 command -v jq >/dev/null || { echo "jq required"; exit 2; }
-bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net true 2>/tmp/bwrap-probe.err || { echo "sandbox: SKIP (bubblewrap cannot create the required namespaces here: $(head -c 200 /tmp/bwrap-probe.err))"; [ -z "${REQUIRE_SANDBOX:-}" ]; exit; }   # CI sets REQUIRE_SANDBOX=1: a skip there is a failure
-# The hook masks /tmp. Expose a throwaway home through /mnt in a private mount
-# namespace so the inner sandbox can exercise the normal read-only home mounts.
-if [ "${1:-}" != --fixture-home ]; then
-  fixture=$(mktemp -d /tmp/orchestrate-sandbox-test.XXXXXX) || exit 2
-  trap 'rm -rf "$fixture"' EXIT
-  mkdir "$fixture/home" "$fixture/copies" || exit 2
-  HOME="$fixture/home" bwrap --bind / / --dev-bind /dev /dev \
-    --bind "$fixture/home" /mnt --bind "$fixture/copies" /var/tmp -- \
-    bash "$0" --fixture-home "$H"
-  exit $?
+if ! probe_error=$(bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net true 2>&1); then
+  echo "sandbox: SKIP (bubblewrap cannot create the required namespaces here: ${probe_error:0:200})"
+  [ -z "${REQUIRE_SANDBOX:-}" ]
+  exit
 fi
-H=$2
-export HOME=/mnt
+
+# The hook masks /tmp. A disposable HOME under /var/tmp stays visible
+# through the hook's read-only root bind without an outer namespace.
+fixture=$(mktemp -d /var/tmp/orchestrate-sandbox-test.XXXXXX) || exit 2
+cleanup() {
+  rm -rf "$fixture" ${VC:+"$VC" "$VC.old"} ${VC2:+"$VC2"} ${VO:+"$VO"} \
+    "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" \
+    "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"
+  if [ -n "$VCL" ]; then rm -f "$VCL"; fi
+}
+uid=$(id -u); proj=sandbox-test-$$; sid=11111111-2222-3333-4444-555555555555
+padid=$(printf '00000%07d' $$)
+VC= VC2= VO= VCL=
+trap cleanup EXIT
+export HOME="$fixture" XDG_CONFIG_HOME="$fixture/.config" XDG_STATE_HOME="$fixture/.local/state"
 systemd-run --user --scope --quiet true 2>/dev/null || export ORCHESTRATE_SANDBOX_NO_CAP=1
 fails=0; n=0
-uid=$(id -u); proj=sandbox-test-$$; sid=11111111-2222-3333-4444-555555555555
 S=/tmp/claude-$uid/$proj/$sid; mkdir -p "$S/scratchpad"
-padid=$(printf '00000%07d' $$); P=/tmp/claude-$uid/s/$padid/scratchpad; mkdir -p "$P"   # the newer scratchpad layout, given as scratchpad_dir
-W=$(mktemp -d "$HOME/.sandbox-test-XXXXXX")           # a directory under $HOME that must stay read-only
+P=/tmp/claude-$uid/s/$padid/scratchpad; mkdir -p "$P"   # the newer scratchpad layout, given as scratchpad_dir
+W=$(mktemp -d "$HOME/.sandbox-test-XXXXXX") || exit 2   # a directory under $HOME that must stay read-only
 socks=$W/cm; mkdir -p "$socks"; : > "$socks/master-socket"
 export ORCHESTRATE_SSH_SOCKET_DIR=$socks
-VC=/var/tmp/orchestrate-copy-sbtest-$$; VO=/var/tmp/sbtest-other-$$   # a build copy the worker may write, and a /var/tmp path it may not
-trap 'rm -rf "$W" "$VC" "$VO" "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"' EXIT
 
 hook() {   # $1 role ("" = main session), $2 command -> the hook's raw output; SP overrides scratchpad_dir ("" = none)
   jq -n --arg r "$1" --arg c "$2" --arg s "$sid" --arg t "$HOME/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
@@ -228,9 +231,13 @@ fi
 # directory on the "Copy:" first line of its prompt (read from its own transcript), plus its scratchpad. Every repo,
 # other copies and the rest of the disk are read-only, no network, credentials hidden, and the typed memory-cap prefix
 # runs the command directly (the whole sandbox is in the cap). scripts/copy_repo.py brings the brief's Files back.
-VC2=/var/tmp/orchestrate-copy-sbtest2-$$; VCL=/var/tmp/orchestrate-copy-sbtestlink-$$; trap 'rm -rf "$W" "$VC" "$VC2" "$VO" "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"; rm -f "$VCL"' EXIT
-mkdir -p "$F/Projects/r" "$F/Projects/other" "$VC/sub" "$VC2" "$VO"; git -C "$F/Projects/r" init -q; git -C "$F/Projects/other" init -q; chmod 700 "$VC" "$VC2"
-ln -sfn "$F/plain" "$VC/out-link"; ln -sfn "$VC2" "$VCL"
+VC=$(mktemp -d /var/tmp/orchestrate-copy-sbtest.XXXXXX) || exit 2
+VC2=$(mktemp -d /var/tmp/orchestrate-copy-sbtest2.XXXXXX) || exit 2
+VO=$(mktemp -d /var/tmp/sbtest-other.XXXXXX) || exit 2
+ln -sT "$VC2" "$VC.link" || exit 2
+VCL=$VC.link
+mkdir -p "$F/Projects/r" "$F/Projects/other" "$VC/sub"; git -C "$F/Projects/r" init -q; git -C "$F/Projects/other" init -q
+ln -sfn "$F/plain" "$VC/out-link"
 brief() {   # the canary's prompt, as the first line of its transcript next to the main session's
   mkdir -p "$F/.claude/projects/$proj/$sid/subagents"
   jq -cn --arg c "$1" '{type:"user",isSidechain:true,message:{role:"user",content:$c}}' > "$F/.claude/projects/$proj/$sid/subagents/agent-a1.jsonl"

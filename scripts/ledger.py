@@ -8,15 +8,21 @@ Subcommands:
   set <ledger.md> <rowid> col=val [col=val ...]
       Rewrite named cells in the ledger-table row whose first column equals
       <rowid>. Column names match the markdown header (case/space-insensitive),
-      e.g. status, check, result. Fails if the row or a column is not found.
+      e.g. status, check, result. Lock and replace the ledger atomically.
+      Use the same cell formatting as row. Fails if the row or a column is not found.
 
   row <ledger.md> cell [cell ...]
       Insert one table row right after the table's last row, even when notes
-      follow the table. Pipes in cells are escaped.
+      follow the table. Lock and replace the ledger atomically. Escape pipes
+      and fold tabs and line breaks to spaces while preserving runs of spaces.
 
-  outcome <outcomes.tsv> run task side role provider model effort status check selected note
+  outcome <outcomes.tsv> run task side role provider model effort status check selected note attempt
       Append one tab-joined row, prefixed with today's date (YYYY-MM-DD).
-      Creates the file if missing. Tabs/newlines in fields are spaced out.
+      Write a header in a new file. Tabs/newlines in fields are spaced out.
+      Accept status and check case-insensitively and store them in lowercase.
+      The attempt is the ledger row id. Repeating the same run and attempt
+      prints replay to stderr if the fields match, or exits 1 if they differ.
+      Keep legacy rows without an attempt as written.
 
   active <ACTIVE> <G>
       Register the normalized path <G> once in the ACTIVE file.
@@ -28,15 +34,16 @@ Subcommands:
 import fcntl
 import os
 import re
+import stat
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 
-OUTCOME_USAGE = (
-    "usage: outcome <outcomes.tsv> run task side role provider model effort "
-    "status check selected note"
-)
+OUTCOME_FIELDS = "run task side role provider model effort status check selected note attempt"
+OUTCOME_USAGE = f"usage: outcome <outcomes.tsv> {OUTCOME_FIELDS}"
+OUTCOME_HEADER = ["date", *OUTCOME_FIELDS.split()]
 OUTCOME_CHOICES = (
     (7, "status", {"done", "failed", "blocked", "refused", "limit", "cancelled", "lost"}),
     (8, "check", {"pass", "fail", "deferred", "-"}),
@@ -67,7 +74,7 @@ def _norm(name: str) -> str:
 
 
 def _cell(value: str) -> str:
-    return " ".join(value.split()).replace("|", r"\|")
+    return re.sub(r"[\t\r\n]+", " ", value).strip().replace("|", r"\|")
 
 
 def _table(lines: list[str]) -> tuple[int, int] | None:
@@ -99,58 +106,58 @@ def set_cells(path: str, rowid: str, assigns: list[str]) -> int:
             return 2
         k, v = a.split("=", 1)
         pairs.append((_norm(k), v))
-    with open(path, encoding="utf-8") as fh:
+    path = os.path.realpath(path)
+    with _locked(path), open(path, encoding="utf-8") as fh:
         lines = fh.readlines()
-    table = _table(lines)
-    if table is None:
-        sys.stderr.write("ledger set: no table header found\n")
-        return 2
-    start, end = table
-    matches = _row_matches(lines, start, end, rowid)
-    if not matches:
-        sys.stderr.write(f"ledger set: no row with id {rowid!r}\n")
-        return 2
-    if len(matches) > 1:
-        sys.stderr.write("ledger set: duplicate id\n")
-        return 2
-    i = matches[0]
-    header = [_norm(c) for c in _split_row(lines[start])]
-    cells = _split_row(lines[i])
-    for k, v in pairs:
-        if k not in header:
-            sys.stderr.write(f"ledger set: no column {k}; have {header}\n")
+        table = _table(lines)
+        if table is None:
+            sys.stderr.write("ledger set: no table header found\n")
             return 2
-        idx = header.index(k)
-        while len(cells) <= idx:
-            cells.append("")
-        cells[idx] = _cell(v)
-    lines[i] = "| " + " | ".join(cells) + " |\n"
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.writelines(lines)
+        start, end = table
+        matches = _row_matches(lines, start, end, rowid)
+        if not matches:
+            sys.stderr.write(f"ledger set: no row with id {rowid!r}\n")
+            return 2
+        if len(matches) > 1:
+            sys.stderr.write("ledger set: duplicate id\n")
+            return 2
+        i = matches[0]
+        header = [_norm(c) for c in _split_row(lines[start])]
+        cells = _split_row(lines[i])
+        for k, v in pairs:
+            if k not in header:
+                sys.stderr.write(f"ledger set: no column {k}; have {header}\n")
+                return 2
+            idx = header.index(k)
+            while len(cells) <= idx:
+                cells.append("")
+            cells[idx] = _cell(v)
+        lines[i] = "| " + " | ".join(cells) + " |\n"
+        _replace_lines(path, lines, mode=stat.S_IMODE(os.fstat(fh.fileno()).st_mode))
     return 0
 
 
 def add_row(path: str, cells: list[str]) -> int:
-    with open(path, encoding="utf-8") as fh:
+    path = os.path.realpath(path)
+    with _locked(path), open(path, encoding="utf-8") as fh:
         lines = fh.readlines()
-    table = _table(lines)
-    if table is None:
-        sys.stderr.write("ledger row: no table found\n")
-        return 2
-    start, end = table
-    if len(cells) != len(_split_row(lines[start])):
-        sys.stderr.write("ledger row: wrong cell count\n")
-        return 2
-    cells = [_cell(c) for c in cells]
-    if _row_matches(lines, start, end, cells[0]):
-        sys.stderr.write("ledger row: duplicate id\n")
-        return 2
-    row = "| " + " | ".join(cells) + " |\n"
-    if not lines[end - 1].endswith("\n"):
-        lines[end - 1] += "\n"
-    lines.insert(end, row)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.writelines(lines)
+        table = _table(lines)
+        if table is None:
+            sys.stderr.write("ledger row: no table found\n")
+            return 2
+        start, end = table
+        if len(cells) != len(_split_row(lines[start])):
+            sys.stderr.write("ledger row: wrong cell count\n")
+            return 2
+        cells = [_cell(c) for c in cells]
+        if _row_matches(lines, start, end, cells[0]):
+            sys.stderr.write("ledger row: duplicate id\n")
+            return 2
+        row = "| " + " | ".join(cells) + " |\n"
+        if not lines[end - 1].endswith("\n"):
+            lines[end - 1] += "\n"
+        lines.insert(end, row)
+        _replace_lines(path, lines, mode=stat.S_IMODE(os.fstat(fh.fileno()).st_mode))
     return 0
 
 
@@ -158,7 +165,14 @@ def _active_path(value: str) -> str:
     return os.path.realpath(os.path.expanduser(value.strip()))
 
 
-def _replace_active(path: str, lines: list[str]) -> None:
+@contextmanager
+def _locked(path: str):
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _replace_lines(path: str, lines: list[str], *, mode: int | None = None) -> None:
     temp = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", newline="", dir=os.path.dirname(path) or ".",
         delete=False,
@@ -166,6 +180,9 @@ def _replace_active(path: str, lines: list[str]) -> None:
     try:
         with temp:
             temp.writelines(lines)
+            if mode is not None:
+                temp.flush()
+                os.fchmod(temp.fileno(), mode)
         os.replace(temp.name, path)
     finally:
         Path(temp.name).unlink(missing_ok=True)
@@ -176,8 +193,7 @@ def _update_active(path: str, g: str, register: bool) -> int:
         sys.stderr.write("ledger active: empty run dir\n")
         return 2
     target = _active_path(g)
-    with open(path + ".lock", "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _locked(path):
         try:
             with open(path, encoding="utf-8", newline="") as fh:
                 lines = fh.readlines()
@@ -203,14 +219,14 @@ def _update_active(path: str, g: str, register: bool) -> int:
             updated.append(target + "\n")
 
         if updated != lines:
-            _replace_active(path, updated)
+            _replace_lines(path, updated)
     return 0
 
 
 def outcome(path: str, fields: list[str]) -> int:
     import datetime
 
-    if len(fields) != 11:
+    if len(fields) != len(OUTCOME_HEADER) - 1:
         sys.stderr.write(OUTCOME_USAGE + "\n")
         return 2
     clean = [re.sub(r"\r\n|[\t\r\n]", " ", field) for field in fields]
@@ -220,9 +236,28 @@ def outcome(path: str, fields: list[str]) -> int:
             sys.stderr.write(f"ledger outcome: invalid {name}\n")
             return 2
     row = "\t".join([datetime.date.today().isoformat(), *clean]) + "\n"
+    path = os.path.realpath(path)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(row)
+    with _locked(path), open(path, "a+", encoding="utf-8", newline="") as fh:
+        fh.seek(0)
+        last_line = ""
+        for last_line in fh:
+            previous = last_line.rstrip("\r\n").split("\t")
+            if len(previous) != len(OUTCOME_HEADER) or previous == OUTCOME_HEADER:
+                continue
+            if previous[1] == clean[0] and previous[-1] == clean[-1]:
+                # The stored date is generated by the tool and is not part of the replay.
+                if previous[1:] == clean:
+                    sys.stderr.write("replay\n")
+                    return 0
+                sys.stderr.write("ledger outcome: conflicting run and attempt\n")
+                return 1
+        prefix = ""
+        if not last_line:
+            prefix = "\t".join(OUTCOME_HEADER) + "\n"
+        elif not last_line.endswith(("\n", "\r")):
+            prefix = "\n"
+        fh.write(prefix + row)
     return 0
 
 

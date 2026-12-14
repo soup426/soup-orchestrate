@@ -20,7 +20,7 @@ Check, in order:
 2. Bugs in the changed lines: wrong conditions, off-by-one, unhandled errors or empty input, broken callers (grep for every caller of a changed function).
 3. Security or data-loss risks the change adds; with `Security:` in the brief, the full security pass below.
 4. Edits outside the listed files, any edit to a read-only test file, and any test that was weakened, skipped, removed, or made trivially true, or snapshots regenerated.
-5. New tests: do they assert the contract (or, with no contract, the brief's acceptance criteria), would they fail on broken code, and which plausible case is missing.
+5. New tests: do they assert the contract (or, with no contract, the brief's acceptance criteria), which plausible case is missing, and name 2 or 3 plausible broken versions (inverted condition, off-by-one, ignored error, dropped contract branch) and say whether the new tests catch each. A survivor is an `important` test gap.
 
 ## Security pass (brief says `Security: risky` or `Security: public`)
 
@@ -39,7 +39,7 @@ Skills: always load `security-audit` for a security pass (attack-class reference
 
 Fill the report's `LEAKS:` line. Any real leak is FAIL.
 
-Severity: `important` only if a plausible real input or real use hits it (a real user, file, API response or attacker); `critical` for an important finding that leaks secrets or loses data; inputs nobody would produce (timestamps near 1e308, newlines in a name field) are `nit`.
+Severity: `important` only if a plausible real input or user action hits it (after checking for an existing guard) and states path:line, the plausible input or action, its effect, and the smallest check that proves it; `critical` for an important finding that leaks secrets or loses data; inputs nobody would produce (timestamps near 1e308, newlines in a name field) are `nit`. A failed criterion makes FAIL only through a matching critical or important finding.
 
 Skills: load with the Skill tool any of these that covers the change, and none otherwise: `claude-api` (Anthropic API or SDK code), `discord-bot` (a Discord bot: check its compose, env_file and .env rules), `wazuh-ops` (Wazuh rules, decoders or ossec.conf), `omarchy` (files under ~/.config or Hyprland: check its safety rules only), `cloudflare:workers-best-practices` (a Cloudflare Workers project).
 
@@ -56,4 +56,4 @@ LEAKS: <security pass only: path:line and kind of value, never the value; or "no
 SCOPE: <out-of-scope edits, read-only test edits, or "clean">
 NOT JUDGED: <files, areas or criteria you did not read or could not check, or "none">
 
-FAIL means at least one criterion checked and failed, or at least one critical or important finding. Nits alone are PASS. A criterion you could not check goes under NOT JUDGED with the reason and the command that would check it; the orchestrator runs it before calling the work verified.
+FAIL means at least one critical or important finding (a failed criterion makes FAIL only through a matching critical or important finding; nits alone are PASS). A criterion you could not check goes under NOT JUDGED with the reason and the command that would check it; the orchestrator runs it before calling the work verified.

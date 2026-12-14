@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tests for repo copies, snapshots, drift checks, and rollback.
+# Tests for repo copies, sandboxed runs, snapshots, drift checks, and rollback.
 # Usage: bash tests/test_copy_repo.sh [path/to/copy_repo.py]
 S=${1:-$(cd "$(dirname "$0")/.." && pwd)/scripts/copy_repo.py}
-W=$(mktemp -d) || exit 2
+W=$(mktemp -d "$PWD/.test-copy-repo.XXXXXXXX") || exit 2
 trap 'rm -rf "$W"' EXIT
 export HOME="$W/home" ORCHESTRATE_HOME="$W/state/orchestrate"
 mkdir -p "$HOME/Projects" "$HOME/.claude/sub" "$HOME/.config/sub"
@@ -16,9 +16,9 @@ echo a > "$R/src/a.py"; echo b > "$R/b.py"; echo keep > "$R/gone.py"; printf '#!
 chmod 644 "$R/src/a.py" "$R/b.py" "$R/gone.py" "$R/run.sh"
 echo "secret" > "$W/outside"
 
-C=$(python3 -I "$S" make "$R" t1); rc=$?
+C=$(python3 -I "$S" make "$R" 65e4-t1); rc=$?
 ok "make: exit 0" "$rc" 0
-case "$C" in "$ORCHESTRATE_HOME"/copies/orchestrate-copy-*-t1-*) ok "make: uses ORCHESTRATE_HOME" x x;; *) ok "make: copy path" "$C" "$ORCHESTRATE_HOME/copies/orchestrate-copy-...-t1-...";; esac
+case "$C" in "$ORCHESTRATE_HOME"/copies/orchestrate-copy-*-65e4-t1-*) ok "make: uses ORCHESTRATE_HOME and the run id" x x;; *) ok "make: copy path" "$C" "$ORCHESTRATE_HOME/copies/orchestrate-copy-...-65e4-t1-...";; esac
 ok "make: new parents are private" "$(stat -c %a "$W/state" "$ORCHESTRATE_HOME" "$ORCHESTRATE_HOME/copies")" "700
 700
 700"
@@ -28,6 +28,8 @@ b"
 ok "make: no .git anywhere in the copy" "$(find "$C" -name .git | wc -l)" 0
 ok "make: the repo keeps its .git" "$(ls -d "$R/.git" "$R/sub/.git" | wc -l)" 2
 ok "make: a bad task name is refused" "$(python3 -I "$S" make "$R" '../x' >/dev/null 2>&1; echo $?)" 2
+long_task=65e4-abcdefghijklmnopqrstuvwxyz1234567890abcd
+ok "make: a run id can prefix a 40-character task name" "$(python3 -I "$S" make "$R" "$long_task" >/dev/null; echo $?)" 0
 R2=$W/repo2; mkdir -p "$R2/ro/sub"; git -C "$R2/ro/sub" init -q; chmod 555 "$R2/ro/sub"
 ok "make: a .git it cannot remove fails cleanly and leaves no copy" "$(python3 -I "$S" make "$R2" t2 >/dev/null 2>&1; echo $?; ls -d "$ORCHESTRATE_HOME"/copies/orchestrate-copy-*-t2-* 2>/dev/null)" 2
 chmod 755 "$R2/ro/sub"
@@ -52,16 +54,152 @@ out=$(ORCHESTRATE_HOME="$W/symlink-base" python3 -I "$S" make "$R" redirected 2>
 ok "make: refuses a symlinked copies directory without writing there" "$rc:$(ls -A "$W/redirected-copies")" "2:"
 has "make: explains the copies directory refusal" "$out" "it is a symlink"
 
+out=$(python3 -I "$S" run "$R" -- /usr/bin/true 2>&1); rc=$?
+ok "run: refuses a non-copy" "$rc" 2
+has "run: explains the non-copy refusal" "$out" "is not a copy made by copy_repo.py make"
+out=$(python3 -I "$S" run "$C" --ro "$R" 2>&1); rc=$?
+ok "run: requires the command separator and a command" "$rc" 2
+has "run: explains usage" "$out" "run <copy> [--ro <path>]... -- <cmd> [args...]"
+
+python=$(command -v python3)
+out=$(PATH="$W/no-bin" "$python" -I "$S" run "$C" -- /bin/sh -c 'echo unsandboxed' 2>"$W/no-bwrap"); rc=$?
+ok "run: exits 2 without executing or writing to stdout when bwrap is missing" "$rc:$out" "2:"
+has "run: explains that bwrap is required" "$(cat "$W/no-bwrap")" "run requires bwrap"
+
+# Check argument handling even when bubblewrap cannot create namespaces.
+mkdir "$W/run-bin" "$W/home-alias-parent"
+cat > "$W/run-bin/bwrap" <<'SH'
+#!/bin/sh
+printf '%s\n' "$@"
+SH
+chmod 755 "$W/run-bin/bwrap"
+run_stub() { PATH="$W/run-bin" "$python" -I "$S" run "$@"; }
+copy_alias="$ORCHESTRATE_HOME/copies/orchestrate-copy-alias"
+ln -s "$C" "$copy_alias"
+ln -s "$ORCHESTRATE_HOME/copies" "$W/copies-alias"
+home_alias="$W/home-alias-parent/home"
+ln -s "$HOME" "$home_alias"
+
+ok "run: refuses a symlink in copies" "$(run_stub "$copy_alias" -- /usr/bin/true >/dev/null 2>&1; echo $?)" 2
+chmod 755 "$C"
+ok "run: refuses a copy others can enter" "$(run_stub "$C" -- /usr/bin/true >/dev/null 2>&1; echo $?)" 2
+chmod 700 "$C"
+ok "run: refuses a directory inside a copy" "$(run_stub "$C/sub" -- /usr/bin/true >/dev/null 2>&1; echo $?)" 2
+
+for mount in "$C" "$ORCHESTRATE_HOME/copies" "$W/copies-alias" "$HOME" "$W" / /tmp /run; do
+  out=$(run_stub "$C" --ro "$mount" -- /usr/bin/true 2>&1); rc=$?
+  ok "run: refuses --ro $mount" "$rc" 2
+  has "run: explains the mount refusal" "$out" "would shadow a protected sandbox mount"
+done
+out=$(ORCHESTRATE_HOME= run_stub "$default_copy" --ro '~/Projects' -- /usr/bin/true 2>&1); rc=$?
+ok "run: refuses --ro ~/Projects for a default copy" "$rc" 2
+has "run: explains the default copy mount refusal" "$out" "would shadow a protected sandbox mount"
+for mount in "$HOME" "$W/home-alias-parent"; do
+  out=$(HOME="$home_alias" run_stub "$C" --ro "$mount" -- /usr/bin/true 2>&1); rc=$?
+  ok "run: refuses --ro $mount when HOME is a symlink" "$rc" 2
+  has "run: explains the symlinked HOME mount refusal" "$out" "would shadow a protected sandbox mount"
+done
+
+tmp_mount="/tmp/${W##*/}"
+out=$(HOME="$home_alias" run_stub "$C" --ro "$tmp_mount" --ro "$C/sub" -- /usr/bin/true 2>&1); rc=$?
+ok "run: accepts --ro subpaths of /tmp and the copy" "$rc" 0
+has "run: passes the /tmp subpath as a read-only bind" "$out" "$(printf '%s\n' --ro-bind "$tmp_mount" "$tmp_mount")"
+has "run: passes the copy subpath as a read-only bind" "$out" "$(printf '%s\n' --ro-bind "$C/sub" "$C/sub")"
+has "run: masks the HOME path" "$out" "$(printf '%s\n' --tmpfs "$home_alias")"
+has "run: masks the real HOME path" "$out" "$(printf '%s\n' --tmpfs "$HOME")"
+has "run: masks /tmp" "$out" $'--tmpfs\n/tmp'
+has "run: masks /run" "$out" $'--tmpfs\n/run'
+has "run: clears the environment" "$out" $'--clearenv\n--setenv\nHOME'
+
+namespace_unavailable() {
+  [[ "$1" == bwrap:* && ( "$1" == *"Operation not permitted"* ||
+                         "$1" == *"No permissions to create a new namespace"* ||
+                         "$1" == *"Function not implemented"* ) ]]
+}
+ok "run: defers when namespaces return ENOSYS" "$(namespace_unavailable 'bwrap: Creating new namespace failed: Function not implemented'; echo $?)" 0
+
+# The default copy is under HOME. It must remain reachable after HOME is masked.
+run_default() { env -u ORCHESTRATE_HOME python3 -I "$S" run "$default_copy" "$@"; }
+if command -v bwrap >/dev/null; then
+  out=$(run_default -- /usr/bin/true 2>&1); rc=$?
+  if [ "$rc" -eq 0 ]; then
+    mkdir "$HOME/toolchain"
+    printf 'tool\n' > "$HOME/toolchain/probe"
+    touch "$HOME/host-only"
+    out=$(ORCHESTRATE_TEST_CANARY=outside run_default --ro "$HOME/toolchain" -- /bin/sh -c '
+      test "$PWD" = "$1" && test ! -e "$HOME/host-only" || exit 10
+      test "$(cat "$HOME/toolchain/probe")" = "tool" || exit 11
+      if (printf changed > "$HOME/toolchain/probe") 2>/dev/null; then exit 12; fi
+      if (printf changed > "$2") 2>/dev/null; then exit 13; fi
+      printf inside > runner-output || exit 14
+      printf temporary > "$HOME/x" || exit 15
+      test -z "${ORCHESTRATE_TEST_CANARY+x}" || exit 16
+      test "$PATH:$TERM" = "/usr/local/bin:/usr/bin:/bin:dumb" || exit 17
+      test -z "$(ls -A /tmp)" && printf temporary > /tmp/orchestrate-probe || exit 18
+      test -z "$(ls -A /run)" || exit 19
+      printf "runner output\n"
+      exit 37
+    ' runner "$default_copy" "$W/outside"); rc=$?
+    ok "run: keeps command stdout and exit code" "$rc:$out" "37:runner output"
+    ok "run: writes inside the copy" "$(cat "$default_copy/runner-output")" inside
+    ok "run: leaves host HOME untouched" "$(test -e "$HOME/x"; echo $?)" 1
+    ok "run: leaves read-only mounts untouched" "$(cat "$HOME/toolchain/probe")" tool
+
+    python3 -I - "$S" "$C" <<'PY'
+import socket
+import subprocess
+import sys
+
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    probe = """
+import socket, sys
+try:
+    with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1):
+        sys.exit(1)
+except OSError:
+    sys.exit(0)
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", sys.argv[1], "run", sys.argv[2], "--",
+         "python3", "-Ic", probe, str(port)],
+        timeout=5,
+    )
+    sys.exit(result.returncode)
+PY
+    ok "run: cannot reach a host loopback listener" "$?" 0
+  elif namespace_unavailable "$out"; then
+    printf 'DEFERRED sandboxed run checks: %s\n' "$out"
+  else
+    ok "run: starts the sandbox" "$rc:$out" "0:"
+  fi
+else
+  echo "DEFERRED sandboxed run checks: bwrap is unavailable"
+fi
+
 B=$W/initial
-snap "$R" "$B" src/a.py new/dir/n.py gone.py b.py
+snap "$R" "$B" src/a.py new/dir/n.py gone.py b.py private.py new-exec.sh special-mode.sh
 
 # The canary's work, plus things it should not get back into the repo.
 echo A > "$C/src/a.py"; mkdir -p "$C/new/dir"; echo n > "$C/new/dir/n.py"; rm "$C/gone.py"; chmod +x "$C/b.py"
+(umask 077; printf 'private\n' > "$C/private.py")
+printf '#!/bin/sh\n' > "$C/new-exec.sh"
+printf '#!/bin/sh\n' > "$C/special-mode.sh"
+chmod 644 "$C/new/dir/n.py"
+chmod 755 "$C/new-exec.sh"
+chmod 7755 "$C/special-mode.sh"
 echo planted > "$C/b2.py"; git init -q "$C/src"; mkdir -p "$C/.claude"; echo '{}' > "$C/.claude/settings.json"
-out=$(back src/a.py new/dir/n.py gone.py b.py 2>&1); rc=$?
+out=$(back src/a.py new/dir/n.py gone.py b.py private.py new-exec.sh special-mode.sh 2>&1); rc=$?
 ok "back: exit 0" "$rc" 0
 ok "back: a named file is updated" "$(cat "$R/src/a.py")" A
 ok "back: a new file in a new directory is created" "$(cat "$R/new/dir/n.py")" n
+ok "back: a new file keeps mode 0644" "$(stat -c %a "$R/new/dir/n.py")" 644
+ok "back: a new executable keeps mode 0755" "$(stat -c %a "$R/new-exec.sh")" 755
+ok "back: the special mode fixture sets all three special bits" "$(stat -c %a "$C/special-mode.sh")" 7755
+ok "back: a new file loses setuid, setgid and sticky bits" "$(stat -c %a "$R/special-mode.sh")" 755
+ok "back: a new private file keeps mode 0600" "$(stat -c %a "$R/private.py"):$(cat "$R/private.py")" "600:private"
 ok "back: a named file deleted in the copy is deleted" "$(ls "$R/gone.py" 2>/dev/null)" ""
 ok "back: the exec bit comes back" "$(stat -c %a "$R/b.py")" 755
 B=$W/exec-base

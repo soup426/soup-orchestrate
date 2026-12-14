@@ -3,12 +3,19 @@
 
   copy_repo.py make <repo> <task>          Print the path of a new private copy under <base>/copies, made with reflinks
                                           where available. Base is ORCHESTRATE_HOME or ~/Projects/.orchestrate.
+                                          Use <run id>-<task> when naming a copy for a run.
+  copy_repo.py run <copy> [--ro <path>]... -- <cmd> [args...]
+                                          Run in a copy made by make, using bwrap to isolate the network and hide
+                                          the host home. The copy is writable and --ro exposes read-only paths.
+                                          The command inherits only HOME, PATH, LANG and TERM from the sandbox.
+                                          Return the command's exit code, or 2 for usage errors or missing bwrap.
   copy_repo.py snap <repo> <snapdir> <file>...
                                           Save named files, their modes and hashes, and which paths are absent.
   copy_repo.py check <snapdir> <repo>     Report changes since the snapshot.
   copy_repo.py back <copy> <repo> --base <snapdir> <file>...
                                           Check named files against the snapshot, then copy them back or delete them
                                           if absent in the copy. List other differences for the reviewer's scope check.
+                                          New files keep their source read, write and execute permissions.
   copy_repo.py restore <snapdir> <repo>   Restore the saved bytes and modes and remove files recorded as absent.
 
 Named paths must be plain repo-relative paths (absolute paths inside the repo are also accepted).
@@ -16,7 +23,7 @@ Paths through symlinks or .git and files that are not regular are refused.
 Back and restore stage writes before changing named files. Each replacement is atomic,
 but concurrent edits or an I/O failure during commit can leave a partially applied batch.
 Staging can leave directory metadata changes or, if cleanup fails, empty directories.
-Exit 0 when done, 2 when refused, 3 on drift. Never run anything from the copy: it is untrusted.
+For file operations, exit 0 when done, 2 when refused, 3 on drift.
 """
 import hashlib, json, os, re, secrets, shutil, stat, subprocess, sys, tempfile, time
 from contextlib import ExitStack, contextmanager, suppress
@@ -27,6 +34,7 @@ MAX_FILE = 50 << 20   # a named file over 50 MiB is refused: back reads each one
 MAX_LIST = 40
 CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+RUN_USAGE = "run <copy> [--ro <path>]... -- <cmd> [args...]"
 
 
 def die(msg) -> NoReturn:
@@ -56,7 +64,7 @@ def remove(copy):
 
 
 def make(repo, task):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", task):
+    if not re.fullmatch(r"(?:[0-9a-f]{4}-)?[A-Za-z0-9_-]{1,40}", task):
         die("the task name may hold only letters, digits, - and _")
     repo = repo_dir(repo)
     home = os.path.expanduser("~")
@@ -151,6 +159,69 @@ def root_directory(path):
             yield fd
     finally:
         os.close(root)
+
+
+@contextmanager
+def copy_directory(copy):
+    copies = os.path.join(copy_base(), "copies")
+    not_a_copy = f"{show(copy)} is not a copy made by copy_repo.py make"
+    if os.path.dirname(copy) != copies or not os.path.basename(copy).startswith(PREFIX):
+        die(not_a_copy)
+    with root_directory(copy) as fd:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            die(not_a_copy)
+        yield fd
+
+
+def run(copy, args):
+    if "--" not in args:
+        die(f"usage: copy_repo.py {RUN_USAGE}")
+    split = args.index("--")
+    mounts, command = args[:split], args[split + 1:]
+    if (not command or len(mounts) % 2 or any(flag != "--ro" for flag in mounts[::2])
+            or not all(mounts[1::2])):
+        die(f"usage: copy_repo.py {RUN_USAGE}")
+
+    copy = os.path.normpath(copy)
+    with copy_directory(copy):
+        home = os.path.expanduser("~")
+        home_path = os.path.abspath(home)
+        real_home = os.path.realpath(home)
+        protected = (copy, home_path, real_home, "/tmp", "/run", "/mnt", "/media")
+        readonly = []
+        for path in mounts[1::2]:
+            path = os.path.abspath(os.path.expanduser(path))
+            # commonpath also normalizes an absolute path starting with two slashes.
+            candidates = (os.path.commonpath((path,)), os.path.realpath(path))
+            if any(os.path.commonpath((candidate, target)) == candidate
+                   for candidate in candidates for target in protected):
+                die(f"refused --ro {show(path)}: it would shadow a protected sandbox mount")
+            readonly.append(path)
+
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            die("run requires bwrap")
+        sandbox = [
+            bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-net",
+            "--new-session", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--tmpfs", home_path, "--tmpfs", "/run",
+        ]
+        if real_home != home_path:
+            sandbox.extend(("--tmpfs", real_home))
+        for path in ("/mnt", "/media"):
+            if os.path.exists(path):
+                sandbox.extend(("--tmpfs", path))
+        sandbox.extend(("--bind", copy, copy))
+        for path in readonly:
+            sandbox.extend(("--ro-bind", path, path))
+        sandbox.extend((
+            "--chdir", copy, "--clearenv", "--setenv", "HOME", home,
+            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            "--setenv", "LANG", os.environ.get("LANG", "C"), "--setenv", "TERM", "dumb",
+            "--", *command,
+        ))
+        os.execv(bwrap, sandbox)
 
 
 def entry_stat(parent, name):
@@ -444,15 +515,17 @@ def plan(copy, entry):
         with open_regular(parent, name, f, "copy") as fh:
             copy_mode = stat.S_IMODE(os.fstat(fh.fileno()).st_mode)
             data = fh.read(MAX_FILE + 1)
-    # Read and write bits stay the repo file's own (0644 for a new file). The owner exec bit, which git tracks,
-    # comes from the copy and is given wherever read is.
-    base = entry["mode"] & 0o666 if present else 0o644
     if len(data) > MAX_FILE:
         die(f"refused '{show(f)}': over {MAX_FILE >> 20} MiB")
+    if not present:
+        return "created", data, copy_mode & 0o777
+    # Existing files keep the repo's read and write bits. The copy's owner exec
+    # bit, which git tracks, is given wherever read is.
+    base = entry["mode"] & 0o666
     mode = base | ((base & 0o444) >> 2 if copy_mode & 0o100 else 0)
-    if present and entry["mode"] in (copy_mode, mode) and entry["sha256"] == hashlib.sha256(data).hexdigest():
+    if entry["mode"] in (copy_mode, mode) and entry["sha256"] == hashlib.sha256(data).hexdigest():
         return ("unchanged",)
-    return ("updated" if present else "created", data, mode)
+    return "updated", data, mode
 
 
 def cached(rel):
@@ -526,14 +599,8 @@ def back(copy, repo, snapdir, files):
     if not files:
         die("name the files to copy back (the brief's Files)")
     copy, repo = os.path.normpath(copy), repo_dir(repo)
-    copies = os.path.join(copy_base(), "copies")
-    if os.path.dirname(copy) != copies or not os.path.basename(copy).startswith(PREFIX):
-        die(f"{show(copy)} is not a copy made by copy_repo.py make")
-    files = list(dict.fromkeys(relative_path(f, repo) for f in files))
-    with root_directory(copy) as copy_fd, root_directory(repo) as repo_fd, manifest(snapdir) as (_, entries):
-        st = os.fstat(copy_fd)
-        if st.st_uid != os.getuid() or st.st_mode & 0o077:
-            die(f"{show(copy)} is not a copy made by copy_repo.py make")
+    with copy_directory(copy) as copy_fd, root_directory(repo) as repo_fd, manifest(snapdir) as (_, entries):
+        files = list(dict.fromkeys(relative_path(f, repo) for f in files))
         for f in files:
             if f not in entries:
                 die(f"refused '{show(f)}': it is not in the base snapshot")
@@ -558,6 +625,8 @@ def back(copy, repo, snapdir, files):
 def main(a):
     if a[:1] == ["make"] and len(a) == 3:
         make(a[1], a[2])
+    elif a[:1] == ["run"] and len(a) >= 2:
+        run(a[1], a[2:])
     elif a[:1] == ["snap"] and len(a) >= 4:
         snap(a[1], a[2], a[3:])
     elif a[:1] == ["check"] and len(a) == 3:
@@ -567,7 +636,7 @@ def main(a):
     elif a[:1] == ["restore"] and len(a) == 3:
         restore(a[1], a[2])
     else:
-        die("usage: copy_repo.py make <repo> <task> | snap <repo> <snapdir> <file>... | check <snapdir> <repo> | "
+        die(f"usage: copy_repo.py make <repo> <task> | {RUN_USAGE} | snap <repo> <snapdir> <file>... | check <snapdir> <repo> | "
             "back <copy> <repo> --base <snapdir> <file>... | restore <snapdir> <repo>")
 
 

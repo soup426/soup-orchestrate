@@ -12,8 +12,9 @@ import ledger
 
 
 TABLE = "| ID | Result | Check |\n| --- | :--- | ---: |\n"
+OUTCOME_HEADER = "date\trun\ttask\tside\trole\tprovider\tmodel\teffort\tstatus\tcheck\tselected\tnote\tattempt\n"
 OUTCOME = ["run", "task", "side", "role", "provider", "model", "effort",
-           "DONE", "PASS", "YES", "note"]
+           "DONE", "PASS", "YES", "note", "alpha"]
 
 
 class LedgerTest(unittest.TestCase):
@@ -47,10 +48,10 @@ class LedgerTest(unittest.TestCase):
         preamble = "Notes with a | pipe.\n| Another pipe in prose\n  "
         original = preamble + TABLE + "| alpha | old | a\\|b |\n"
         self.ledger_file.write_text(original, encoding="utf-8")
-        self.run_ledger("set", self.ledger_file, "alpha", " RESULT = a\n\t b  | c ")
+        self.run_ledger("set", self.ledger_file, "alpha", " RESULT = a\n\tb  | c ")
         self.assertEqual(
             self.ledger_file.read_text(encoding="utf-8"),
-            preamble + TABLE + "| alpha | a b \\| c | a\\|b |\n",
+            preamble + TABLE + "| alpha | a b  \\| c | a\\|b |\n",
         )
 
     def test_set_rejects_duplicate_id_without_editing_file(self):
@@ -87,9 +88,9 @@ class LedgerTest(unittest.TestCase):
         first = TABLE + "| old | existing | |\n"
         later = "Notes with a | pipe\n\n" + TABLE + "| later | untouched | |\n"
         self.ledger_file.write_text(first + later, encoding="utf-8")
-        self.run_ledger("row", self.ledger_file, "new", " two\n\t words | ", " ok ")
+        self.run_ledger("row", self.ledger_file, "new", " two\r\n\twords  here | ", " ok ")
         self.assertEqual(self.ledger_file.read_text(encoding="utf-8"),
-                         first + "| new | two words \\| | ok |\n" + later)
+                         first + "| new | two words  here \\| | ok |\n" + later)
 
     def test_row_inserts_after_an_empty_table_without_final_newline(self):
         self.ledger_file.write_text(TABLE.rstrip("\n"), encoding="utf-8")
@@ -97,7 +98,47 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(self.ledger_file.read_text(encoding="utf-8"),
                          TABLE + "| new |  |  |\n")
 
-    def test_outcome_rejects_ten_or_twelve_fields(self):
+    def test_row_and_set_replace_complete_ledger_under_sidecar_lock(self):
+        original = TABLE
+        inserted = TABLE + "| new | initial |  |\n"
+        updated = TABLE + "| new | final |  |\n"
+        self.ledger_file.write_text(original, encoding="utf-8")
+        self.ledger_file.chmod(0o640)
+        lock_path = self.ledger_file.with_suffix(".md.lock")
+        replace = os.replace
+        changes = iter([(original, inserted), (inserted, updated)])
+
+        def check_lock():
+            with lock_path.open() as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def check_open(path, *args, **kwargs):
+            if Path(path) == self.ledger_file:
+                check_lock()
+            return open(path, *args, **kwargs)
+
+        def check_replace(source, destination):
+            before, after = next(changes)
+            self.assertEqual(Path(destination), self.ledger_file)
+            self.assertEqual(Path(source).parent, self.root)
+            self.assertNotEqual(Path(source), self.ledger_file)
+            self.assertEqual(self.ledger_file.read_text(encoding="utf-8"), before)
+            self.assertEqual(Path(source).read_text(encoding="utf-8"), after)
+            check_lock()
+            replace(source, destination)
+
+        with (
+            patch.object(ledger, "open", side_effect=check_open, create=True),
+            patch.object(ledger.os, "replace", side_effect=check_replace) as replace_mock,
+        ):
+            self.run_ledger("row", self.ledger_file, "new", "initial", "")
+            self.run_ledger("set", self.ledger_file, "new", "result=final")
+        self.assertEqual(replace_mock.call_count, 2)
+        self.assertEqual(self.ledger_file.read_text(encoding="utf-8"), updated)
+        self.assertEqual(self.ledger_file.stat().st_mode & 0o777, 0o640)
+
+    def test_outcome_rejects_eleven_or_thirteen_fields(self):
         for fields in (OUTCOME[:-1], [*OUTCOME, "extra"]):
             with self.subTest(count=len(fields)):
                 self.run_ledger("outcome", self.outcomes, *fields, status=2,
@@ -116,15 +157,73 @@ class LedgerTest(unittest.TestCase):
     def test_outcome_appends_dated_rows_with_sanitized_fields(self):
         fields = OUTCOME.copy()
         fields[0] = "run\tname"
-        fields[-1] = "one\ntwo\r\nthree\rfour"
+        fields[-2] = "one\ntwo\r\nthree\rfour"
         self.run_ledger("outcome", self.outcomes, *fields)
         self.run_ledger("outcome", self.outcomes, *OUTCOME)
         today = datetime.date.today().isoformat()
         prefix = "\ttask\tside\trole\tprovider\tmodel\teffort\tdone\tpass\tyes\t"
         self.assertEqual(
             self.outcomes.read_text(encoding="utf-8"),
-            f"{today}\trun name{prefix}one two three four\n{today}\trun{prefix}note\n",
+            OUTCOME_HEADER
+            + f"{today}\trun name{prefix}one two three four\talpha\n{today}\trun{prefix}note\talpha\n",
         )
+
+    def test_outcome_uses_the_canonical_sidecar_lock_for_a_symlink(self):
+        self.outcomes.parent.mkdir()
+        alias = self.root / "alias.tsv"
+        alias.symlink_to(self.outcomes)
+        lock_path = self.outcomes.with_suffix(".tsv.lock")
+
+        def check_open(path, *args, **kwargs):
+            if Path(path) in (alias, self.outcomes):
+                self.assertEqual(Path(path), self.outcomes)
+                with lock_path.open() as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return open(path, *args, **kwargs)
+
+        with patch.object(ledger, "open", side_effect=check_open, create=True):
+            self.run_ledger("outcome", alias, *OUTCOME)
+            self.run_ledger("outcome", self.outcomes, *OUTCOME, error="replay")
+        self.assertTrue(alias.is_symlink())
+        self.assertFalse(alias.with_suffix(".tsv.lock").exists())
+
+    def test_outcome_preserves_headerless_legacy_rows(self):
+        self.outcomes.parent.mkdir()
+        fields = [*OUTCOME[:7], "done", "pass", "yes", *OUTCOME[10:]]
+        legacy = "\t".join(["2020-01-01", *fields[:-1]]).encode()
+        self.outcomes.write_bytes(legacy)
+
+        self.run_ledger("outcome", self.outcomes, *OUTCOME)
+        new_row = "\t".join([datetime.date.today().isoformat(), *fields]).encode()
+        expected = legacy + b"\n" + new_row + b"\n"
+        self.assertEqual(self.outcomes.read_bytes(), expected)
+        self.run_ledger("outcome", self.outcomes, *OUTCOME, error="replay")
+        self.assertEqual(self.outcomes.read_bytes(), expected)
+
+    def test_outcome_leaves_legacy_rows_and_detects_replays_and_conflicts(self):
+        self.outcomes.parent.mkdir()
+        fields = [*OUTCOME[:7], "done", "pass", "yes", *OUTCOME[10:]]
+        old_row = "\t".join(["2020-01-01", *fields[:-1]])
+        self.outcomes.write_bytes((OUTCOME_HEADER.rstrip("\n").rsplit("\t", 1)[0]
+                                   + "\r\n" + old_row + "\r\n").encode())
+        legacy = self.outcomes.read_bytes()
+        self.run_ledger("outcome", self.outcomes, *OUTCOME)
+        appended = self.outcomes.read_bytes()
+        self.assertTrue(appended.startswith(legacy))
+        self.assertEqual(len(appended.splitlines()), 3)
+
+        # A replay the next day still matches the original invocation.
+        with patch.object(datetime, "date", wraps=datetime.date) as date:
+            date.today.return_value = date(2030, 1, 1)
+            self.assertEqual(self.run_ledger("outcome", self.outcomes, *fields,
+                                             error="replay"), "")
+        changed = [*OUTCOME[:-2], "different note", OUTCOME[-1]]
+        self.run_ledger("outcome", self.outcomes, *changed, status=1,
+                        error="conflicting run and attempt")
+        self.assertEqual(self.outcomes.read_bytes(), appended)
+        self.run_ledger("outcome", self.outcomes, *OUTCOME[:-1], "retry")
+        self.assertEqual(len(self.outcomes.read_bytes().splitlines()), 4)
 
     def test_active_creates_missing_file_and_registers_once(self):
         target = self.root / "checkout"

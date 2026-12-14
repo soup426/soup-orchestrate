@@ -1,4 +1,4 @@
-# claude-orchestrate
+# soup-orchestrate
 
 Orchestrate v2 is a coding workflow for Claude Code. The main session plans the work, delegates bounded briefs to other providers, checks the returned changes in the target repo and integrates them. One independent reviewer covers big or risky changes and changes whose tests were written by the coder in the small-job lane.
 

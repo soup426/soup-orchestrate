@@ -18,7 +18,7 @@ t allow "$(j WebSearch ',"agent_id":"a1","agent_type":"researcher"')" "researche
 t pass "$(j WebFetch ',"agent_id":"a1","agent_type":"Explore"')" "Explore keeps auto mode review (no network role)"
 t pass "$(j WebFetch ',"agent_id":"a1","agent_type":"reviewer"')" "reviewer"
 t pass "$(j WebFetch ',"agent_id":"a1","agent_type":"security"')" "security"
-t pass "$(j WebFetch ',"agent_id":"a1","agent_type":"worker"')" "worker"
+t pass "$(j WebFetch ',"agent_id":"a1","agent_type":"custom-agent"')" "custom-agent"
 t pass "$(j WebFetch ',"agent_id":"a1","agent_type":"general-purpose"')" "general-purpose"
 t pass "$(j WebFetch ',"agent_id":"a1","agent_type":"verifier"')" "verifier (Playwright is a separate decision)"
 t pass "$(j WebFetch ',"agent_type":"researcher"')" "agent_type without agent_id is the main session (--agent), not a subagent"

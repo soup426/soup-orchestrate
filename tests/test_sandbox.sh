@@ -4,8 +4,21 @@
 # Needs bubblewrap with user namespaces; without it the suite prints SKIP and passes (CI sets REQUIRE_SANDBOX=1, which turns the skip into a failure).
 H=${1:-$(cd "$(dirname "$0")/.." && pwd)/hooks/sandbox_wrap.py}
 command -v jq >/dev/null || { echo "jq required"; exit 2; }
-bwrap --ro-bind / / true 2>/dev/null || { echo "sandbox: SKIP (bubblewrap cannot create a sandbox here)"; [ -z "${REQUIRE_SANDBOX:-}" ]; exit; }   # CI sets REQUIRE_SANDBOX=1: a skip there is a failure
-systemd-run --user --scope --quiet true 2>/dev/null || export ORCHESTRATE_SANDBOX_NO_CAP=1   # no user session: test the sandbox without the cap
+bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net true 2>/dev/null || { echo "sandbox: SKIP (bubblewrap cannot create the required namespaces here)"; [ -z "${REQUIRE_SANDBOX:-}" ]; exit; }   # CI sets REQUIRE_SANDBOX=1: a skip there is a failure
+# The hook masks /tmp. Expose a throwaway home through /mnt in a private mount
+# namespace so the inner sandbox can exercise the normal read-only home mounts.
+if [ "${1:-}" != --fixture-home ]; then
+  fixture=$(mktemp -d /tmp/orchestrate-sandbox-test.XXXXXX) || exit 2
+  trap 'rm -rf "$fixture"' EXIT
+  mkdir "$fixture/home" "$fixture/copies" || exit 2
+  HOME="$fixture/home" bwrap --bind / / --dev-bind /dev /dev \
+    --bind "$fixture/home" /mnt --bind "$fixture/copies" /var/tmp -- \
+    bash "$0" --fixture-home "$H"
+  exit $?
+fi
+H=$2
+export HOME=/mnt
+systemd-run --user --scope --quiet true 2>/dev/null || export ORCHESTRATE_SANDBOX_NO_CAP=1
 fails=0; n=0
 uid=$(id -u); proj=sandbox-test-$$; sid=11111111-2222-3333-4444-555555555555
 S=/tmp/claude-$uid/$proj/$sid; mkdir -p "$S/scratchpad"
@@ -26,12 +39,11 @@ ok() { n=$((n+1)); if [ "$2" = "$3" ]; then :; else fails=$((fails+1)); echo "WR
 has() { n=$((n+1)); case $2 in *"$3"*) ;; *) fails=$((fails+1)); echo "WRONG $1: [$3] not in [${2:0:300}]";; esac; }
 hasnt() { n=$((n+1)); case $2 in *"$3"*) fails=$((fails+1)); echo "WRONG $1: [$3] found";; esac; }
 
-# 1. Who is wrapped: only the five read-only roles and Explore. The main session, the worker and unknown agents pass untouched.
+# 1. Who is wrapped: only the four read-only roles and Explore. The main session and unknown agents pass untouched.
 ok "main session untouched" "$(hook "" "echo hi")" ""
-ok "worker untouched" "$(hook worker "echo hi")" ""
 ok "unknown agent untouched" "$(hook general-purpose "echo hi")" ""
 ok "Explore is wrapped (read-only search agent)" "$(hook Explore "echo hi" | jq -r .hookSpecificOutput.permissionDecision)" allow
-for r in reviewer security researcher inspector verifier; do
+for r in reviewer researcher inspector verifier; do
   out=$(hook "$r" "echo hi")
   ok "$r decision" "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" allow
   ok "$r keeps other input fields" "$(jq -r .hookSpecificOutput.updatedInput.timeout <<<"$out")" 5000
@@ -41,9 +53,9 @@ done
 # 2. Writes: nothing outside the session directory, whatever the spelling.
 run reviewer "echo x > $W/a" >/dev/null;                               ok "redirect into home" "$(ls "$W" | tr '\n' ' ')" "cm "
 run reviewer "python3 -c \"open('$W/b','w').write('x')\"" >/dev/null;  ok "write from an interpreter" "$(ls "$W" | tr '\n' ' ')" "cm "
-run security "touch $W/c; cp /etc/hostname $W/d; mkdir $W/e" >/dev/null; ok "touch, cp, mkdir" "$(ls "$W" | tr '\n' ' ')" "cm "
+run reviewer "touch $W/c; cp /etc/hostname $W/d; mkdir $W/e" >/dev/null; ok "touch, cp, mkdir" "$(ls "$W" | tr '\n' ' ')" "cm "
 : > "$W/keep"; run researcher "rm -f $W/keep" >/dev/null;              ok "rm" "$(ls "$W" | tr '\n' ' ')" "cm keep "; rm -f "$W/keep"
-git -C "$W" init -q r && echo one > "$W/r/f" && git -C "$W/r" add f && git -C "$W/r" -c user.name=t -c user.email=t@t commit -qm one && echo two > "$W/r/f"
+git -C "$W" init -q r && echo one > "$W/r/f" && git -C "$W/r" add f && git -C "$W/r" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm one && echo two > "$W/r/f"
 run reviewer "git -C $W/r stash" >/dev/null;                           ok "git stash leaves the tree alone" "$(cat "$W/r/f")" two
 has "read-only git works" "$(run reviewer "git -C $W/r status --short; git -C $W/r diff --stat")" " M f"
 ok "scratch write works" "$(run reviewer "echo data > $S/scratchpad/out.txt && cat $S/scratchpad/out.txt")" data
@@ -57,9 +69,9 @@ c=$'cat <<\'EOF\'\nline "one" $HOME\nline \'two\'\nEOF'
 ok "here-doc" "$(run reviewer "$c")" "$(bash -c "$c")"
 run reviewer "exit 3" >/dev/null; ok "exit code" "$?" 3
 
-# 4. Network: off for reviewer and security; shared for researcher, verifier and inspector (its allow-list has curl GET and nc -z).
+# 4. Network: off for reviewer and Explore; shared for researcher, verifier and inspector (its allow-list has curl GET and nc -z).
 host_net=$(readlink /proc/self/ns/net)
-for r in reviewer security Explore; do n=$((n+1)); [ "$(run "$r" "readlink /proc/self/ns/net")" != "$host_net" ] || { fails=$((fails+1)); echo "WRONG $r: shares the host network"; }; done
+for r in reviewer Explore; do n=$((n+1)); [ "$(run "$r" "readlink /proc/self/ns/net")" != "$host_net" ] || { fails=$((fails+1)); echo "WRONG $r: shares the host network"; }; done
 for r in researcher inspector verifier; do ok "$r network" "$(run "$r" "readlink /proc/self/ns/net")" "$host_net"; done
 
 # 5. Ways out of a read-only root: the user bus, docker, the ssh agent, devices.
@@ -72,8 +84,8 @@ for r in reviewer researcher; do ok "$r: the secret is not in the sandbox's firs
 F=$W/fh; mkdir -p "$F/.ssh/cm"; : > "$F/.ssh/config"; : > "$F/.ssh/id_test"; : > "$F/.ssh/cm/sock"
 ok "inspector: config and sockets come back, keys do not" "$(HOME=$F ORCHESTRATE_SSH_SOCKET_DIR=$F/.ssh/cm run inspector "ls -A $F/.ssh $F/.ssh/cm" | tr '\n' ' ')" "$F/.ssh: cm config  $F/.ssh/cm: sock "
 ok "researcher: nothing comes back" "$(HOME=$F ORCHESTRATE_SSH_SOCKET_DIR=$F/.ssh/cm run researcher "ls -A $F/.ssh | wc -l")" 0
-mkdir -p "$F/.config/orchestrate" "$F/bin"; : > "$F/.ssh/cm/sock2"; echo rooty > "$F/.config/orchestrate/ssh-hidden-hosts"
-printf '#!/bin/sh\n[ "$2" = rooty ] && echo "controlpath %s/.ssh/cm/sock" || echo "controlpath %s/.ssh/cm/none"\n' "$F" "$F" > "$F/bin/ssh"; chmod +x "$F/bin/ssh"
+mkdir -p "$F/.config/orchestrate" "$F/bin"; : > "$F/.ssh/cm/sock2"; echo privileged-host > "$F/.config/orchestrate/ssh-hidden-hosts"
+printf '#!/bin/sh\n[ "$2" = privileged-host ] && echo "controlpath %s/.ssh/cm/sock" || echo "controlpath %s/.ssh/cm/none"\n' "$F" "$F" > "$F/bin/ssh"; chmod +x "$F/bin/ssh"
 ok "inspector: a listed host's open connection is masked, the others stay" "$(PATH=$F/bin:$PATH HOME=$F ORCHESTRATE_SSH_SOCKET_DIR=$F/.ssh/cm run inspector "stat -c %F $F/.ssh/cm/sock $F/.ssh/cm/sock2" | tr '\n' ' ')" "character special file regular empty file "
 echo "bad name!" > "$F/.config/orchestrate/ssh-hidden-hosts"
 has "inspector: an unreadable list denies" "$(PATH=$F/bin:$PATH HOME=$F ORCHESTRATE_SSH_SOCKET_DIR=$F/.ssh/cm hook inspector "true")" '"permissionDecision": "deny"'
@@ -82,7 +94,7 @@ rm "$F/.config/orchestrate/ssh-hidden-hosts"
 mkdir -p "$F/.aws" "$F/.config/gh" "$F/.claude" "$F/mine"
 for p in .git-credentials .claude/.credentials.json .aws/credentials .config/gh/hosts.yml mine/key; do echo tok > "$F/$p"; done
 echo ok > "$F/plain"; printf '# my own\n~/mine\n' > "$F/.config/orchestrate/hidden-paths"
-for r in reviewer security researcher verifier; do
+for r in reviewer researcher verifier; do
   hasnt "$r: credential files do not read" "$(HOME=$F run "$r" "cat $F/.git-credentials $F/.claude/.credentials.json" 2>&1)" tok
   ok "$r: credential dirs are empty" "$(HOME=$F run "$r" "ls -A $F/.aws $F/.config/gh $F/mine" | tr -d '\n')" "$F/.aws:$F/.config/gh:$F/mine:"
 done
@@ -159,7 +171,7 @@ ok "reviewer: a scratchpad_dir outside the layout is not trusted" "$(SP=$O.d too
 ln -sfn "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}"
 ok "reviewer: a scratchpad_dir reached through a symlink is not trusted" "$(SP=/tmp/claude-$uid/s/9${padid:1}/scratchpad tool reviewer Read "{\"file_path\":\"/tmp/claude-$uid/s/9${padid:1}/scratchpad/x\"}")" deny
 ok "main session: Read of /tmp is untouched" "$(tool "" Read "{\"file_path\":\"$O\"}")" none
-ok "worker: Read of /tmp is untouched" "$(tool worker Read "{\"file_path\":\"$O\"}")" none
+ok "unknown role: Read of /tmp is untouched" "$(tool custom-agent Read "{\"file_path\":\"$O\"}")" none
 ok "Bash: scratchpad_dir is writable" "$(run reviewer "echo pad > $P/b.txt && cat $P/b.txt"; cat "$P/b.txt" 2>/dev/null)" "pad
 pad"
 SP=$O.d run reviewer "echo x > $O.d/w" >/dev/null; ok "Bash: an untrusted scratchpad_dir is not bound" "$(ls -A "$O.d" | wc -l)" 0
@@ -175,10 +187,6 @@ conn="python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('$W
 ok "the test socket is live" "$(bash -c "$conn")" CONNECTED
 for r in reviewer researcher verifier; do hasnt "$r cannot connect to a socket under home" "$(run "$r" "$conn")" CONNECTED; done
 kill "$spid" 2>/dev/null; rm -f "$W/app.sock"
-if [ -d "$HOME/.ssh" ]; then   # private keys: hidden from every role, the config stays for the roles that may ssh
-  for r in reviewer researcher verifier; do ok "$r: ~/.ssh is empty" "$(run "$r" 'ls -A ~/.ssh | wc -l')" 0; done
-  ok "inspector: no private keys" "$(run inspector 'ls -A ~/.ssh | grep -c -v -x -e config -e config.d -e known_hosts -e cm')" 0
-fi
 ok "no serial devices" "$(run reviewer 'ls /dev | grep -c -E "ttyUSB|ttyACM|sd[a-z]|nvme"')" 0
 
 # 6. ssh master sockets: hidden unless the role may ssh, and for the verifier only when the whole command is a probe.
@@ -186,32 +194,37 @@ ok "reviewer: sockets hidden" "$(run reviewer "ls -A $socks | wc -l")" 0
 ok "researcher: sockets hidden" "$(run researcher "ls -A $socks | wc -l")" 0
 ok "verifier, ordinary command: sockets hidden" "$(run verifier "ls -A $socks | wc -l")" 0
 ok "inspector: sockets visible" "$(run inspector "ls -A $socks")" master-socket
-probe="ssh -O check atlas && ssh -o BatchMode=yes atlas 'cat /etc/hostname'"
+probe="ssh -O check example-host && ssh -o BatchMode=yes example-host 'cat /etc/hostname'"
 hasnt "verifier probe: sockets visible" "$(wrapped verifier "$probe")" "--tmpfs $socks"
 has "verifier script: sockets hidden" "$(wrapped verifier "python3 deploy_check.py")" "--tmpfs $socks"
 # A verifier command that runs ssh but is no probe would only die on "Bad owner or permissions": refuse it with the reason.
-out=$(hook verifier "ssh atlas 'rm -rf /srv/x'")
+out=$(hook verifier "ssh example-host 'rm -rf /srv/x'")
 ok "verifier ssh that is no probe is denied" "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" deny
-has "verifier ssh deny gives the probe's reason" "$(jq -r .hookSpecificOutput.permissionDecisionReason <<<"$out")" "ssh -O check atlas"
-has "verifier: ssh the hook cannot see still runs with sockets hidden" "$(wrapped verifier "bash -c 'ssh atlas rm x'")" "--tmpfs $socks"
-ok "verifier ssh after a pipe is denied" "$(hook verifier "echo x | ssh atlas 'cat'" | jq -r .hookSpecificOutput.permissionDecision)" deny
+has "verifier ssh deny gives the probe's reason" "$(jq -r .hookSpecificOutput.permissionDecisionReason <<<"$out")" "ssh -O check example-host"
+has "verifier: ssh the hook cannot see still runs with sockets hidden" "$(wrapped verifier "bash -c 'ssh example-host rm x'")" "--tmpfs $socks"
+ok "verifier ssh after a pipe is denied" "$(hook verifier "echo x | ssh example-host 'cat'" | jq -r .hookSpecificOutput.permissionDecision)" deny
 ok "verifier: a command that only mentions ssh still runs" "$(hook verifier "grep -c ssh /nonexistent > /tmp/o" | jq -r .hookSpecificOutput.permissionDecision)" allow
-ok "verifier: an ssh word inside quotes still runs" "$(hook verifier "echo 'x; ssh atlas' > /tmp/o" | jq -r .hookSpecificOutput.permissionDecision)" allow
+ok "verifier: an ssh word inside quotes still runs" "$(hook verifier "echo 'x; ssh example-host' > /tmp/o" | jq -r .hookSpecificOutput.permissionDecision)" allow
 
 # 7. The inspector is still checked whole by inspector_guard.py before anything runs.
-out=$(hook inspector "ssh atlas 'systemctl restart nginx'")
+out=$(hook inspector "ssh example-host 'systemctl restart nginx'")
 ok "inspector write is denied" "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" deny
 ok "inspector deny has no rewrite" "$(jq -r '.hookSpecificOutput.updatedInput // "none"' <<<"$out")" none
 ok "inspector local write is denied" "$(hook inspector "rm -rf /tmp/x" | jq -r .hookSpecificOutput.permissionDecision)" deny
 ok "inspector probe is allowed" "$(hook inspector "$probe" | jq -r .hookSpecificOutput.permissionDecision)" allow
 
 # 8. The cap: every wrapped command runs in the slice.
+cap_command=$(ORCHESTRATE_SANDBOX_NO_CAP= wrapped reviewer "true")
+case "$cap_command" in
+  'env -i '*" systemd-run --user --scope --quiet --slice=orchestrate.slice -- bwrap "*) ok "environment precedes the slice prefix" yes yes ;;
+  *) ok "environment precedes the slice prefix" "$cap_command" "env -i <allowlist> systemd-run ... -- bwrap ..." ;;
+esac
+hasnt "slice prefix has no per-run memory limit" "$cap_command" "MemoryMax=6G"
 if [ -z "${ORCHESTRATE_SANDBOX_NO_CAP:-}" ]; then
   has "runs in orchestrate.slice" "$(run reviewer "cat /proc/self/cgroup")" "orchestrate.slice"
-  has "cap flags" "$(wrapped reviewer "true")" "MemoryMax="
 fi
 
-# 8b. worker-canary (the worker in trial): it writes only its own copy of the repo, the /var/tmp/orchestrate-copy-*
+# 8b. Exercise sandbox_wrap.py's retained writer mode. It writes only its own /var/tmp/orchestrate-copy-*
 # directory on the "Copy:" first line of its prompt (read from its own transcript), plus its scratchpad. Every repo,
 # other copies and the rest of the disk are read-only, no network, credentials hidden, and the typed memory-cap prefix
 # runs the command directly (the whole sandbox is in the cap). scripts/copy_repo.py brings the brief's Files back.
@@ -258,7 +271,7 @@ ok "worker-canary: a file stops at the limit, which it cannot raise" "$(stat -c 
 rm -f "$VC/big.bin"
 n=$((n+1)); [ "$(HOME=$F run worker-canary "readlink /proc/self/ns/net")" != "$host_net" ] || { fails=$((fails+1)); echo "WRONG worker-canary: shares the host network"; }
 hasnt "worker-canary: credential files do not read" "$(HOME=$F run worker-canary "cat $F/.git-credentials $F/.aws/credentials" 2>&1)" tok
-ok "worker-canary: the capped form runs its command" "$(HOME=$F run worker-canary "systemd-run --user --scope --quiet --slice=orchestrate.slice -p MemoryMax=6G -p MemorySwapMax=1G -- bash -c 'cd $F/Projects/r && echo capped'")" capped
+ok "worker-canary: the capped form runs its command" "$(HOME=$F run worker-canary "systemd-run --user --scope --quiet --slice=orchestrate.slice -- bash -c 'cd $F/Projects/r && echo capped'")" capped
 has "worker-canary: systemd-run without -- says why" "$(HOME=$F run worker-canary "systemd-run --user true; echo rc=\$?")" "rc=2"
 ok "reviewer still has no systemd-run" "$(HOME=$F run reviewer 'systemd-run --user --scope --quiet -- true 2>/dev/null; echo $?' | tail -1 | tr -d 0)" "1"
 ok "worker-canary: Write in its copy passes" "$(tool worker-canary Write "{\"file_path\":\"$VC/b.py\"}")" none
@@ -289,12 +302,12 @@ ln -s "$F/Projects" "$VC/odir"
 ok "worker-canary: a .. after a symlink out of its copy is denied (normalising would hide the link)" "$(tool worker-canary Write "{\"file_path\":\"$VC/odir/../zz\"}")" deny
 ok "worker-canary: a path spelled with ./ or // is denied" "$(tool worker-canary Write "{\"file_path\":\"$VC/./b.py\"}")$(tool worker-canary Write "{\"file_path\":\"$VC//b.py\"}")" denydeny
 rm "$VC/odir"
-ok "worker-canary: its frontmatter hook denies input without an agent id" "$(echo '{"tool_name":"Write","tool_input":{"file_path":"/x"}}' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
+ok "writer mode: an explicit role denies input without an agent id" "$(echo '{"tool_name":"Write","tool_input":{"file_path":"/x"}}' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
 ok "worker-canary: ... and input that is not JSON" "$(echo 'not json' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
 ok "worker-canary: ... and another agent's input" "$(jq -n '{agent_id:"a1",agent_type:"reviewer",tool_name:"Write",tool_input:{file_path:"/x"}}' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
 bg=$(jq -n --arg s "$sid" --arg t "$F/.claude/projects/$proj/$sid.jsonl" '{session_id:$s, transcript_path:$t, tool_name:"Bash", tool_input:{command:"sleep 1", run_in_background:true}, agent_id:"a1", agent_type:"worker-canary"}' | HOME=$F python3 -I "$H" | jq -r .hookSpecificOutput.permissionDecision)
 ok "worker-canary: background Bash is denied" "$bg" deny
-ok "worker: Write still passes untouched" "$(tool worker Write "{\"file_path\":\"$F/.bashrc\"}")" none
+ok "unknown role: Write still passes untouched" "$(tool custom-agent Write "{\"file_path\":\"$F/.bashrc\"}")" none
 
 # 9. Failing closed: a subagent call the hook cannot process is denied, never passed through unwrapped.
 ok "broken input is denied" "$(echo '{"agent_id":"a1","agent_type":"reviewer","tool_input":"oops"}' | python3 -I "$H" | jq -r .hookSpecificOutput.permissionDecision)" deny

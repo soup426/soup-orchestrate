@@ -1,34 +1,62 @@
 #!/usr/bin/env bash
-# Compare an installed ~/.claude against this repo.
-# Hooks must match exactly (after the user's home path is written back as $HOME): a hook that differs or is missing
-# is drift, and the exit code is 1. Agents and skills are only reported, because an installed copy may carry
-# private details on purpose (your own MCP tools, host names in a skill).
-# Not compared on purpose: file modes, and installed hooks the repo does not ship (your own private hooks).
-# Usage: scripts/check_drift.sh [--quiet]   (--quiet prints only hook drift and installed agents the repo does not ship)
+# Usage: scripts/check_drift.sh [--quiet]
+# Hook and helper drift fails the check. Agent and skill drift is informational.
+# --quiet suppresses agent and skill comparisons, but still reports extra agents.
+set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
-claude=${CLAUDE_DIR:-$HOME/.claude}
-quiet=0; [ "${1:-}" = --quiet ] && quiet=1
-# Literal match (no regex), and both sides go through it so trailing-newline handling is the same.
-norm() { awk -v h="$HOME" '{o=""; while ((i = index($0, h)) > 0) { o = o substr($0, 1, i-1) "$HOME"; $0 = substr($0, i+length(h)) } print o $0}' "$1"; }
-bad=0
-for f in "$here"/hooks/*.sh "$here"/hooks/*.py; do
-  [ -f "$f" ] || continue
-  n=$(basename "$f"); i=$claude/hooks/$n
-  if [ ! -f "$i" ]; then echo "hook missing: $n"; bad=1
-  elif ! cmp -s <(norm "$i") <(norm "$f"); then echo "hook differs: $n"; bad=1; fi
-done
-# Printed even with --quiet (still exit 0): sandbox_wrap.py wraps only the roles it names, so a stray copy runs Bash unsandboxed.
-for i in "$claude"/agents/*.md; do
-  [ -f "$i" ] && [ ! -f "$here/agents/$(basename "$i")" ] && echo "agent not in repo: $(basename "$i") (its Bash is not sandboxed unless hooks/sandbox_wrap.py names it)"
-done
-if [ "$quiet" = 0 ]; then
-  for f in "$here"/agents/*.md; do
-    n=$(basename "$f"); i=$claude/agents/$n
-    if [ ! -f "$i" ]; then echo "agent missing: $n"; elif ! cmp -s <(norm "$i") <(norm "$f"); then echo "agent differs: $n"; fi
-  done
-  for f in "$here"/skills/*/*.md; do
-    n=$(basename "$(dirname "$f")")/$(basename "$f"); i=$claude/skills/$n
-    if [ ! -f "$i" ]; then echo "skill missing: $n"; elif ! cmp -s <(norm "$i") <(norm "$f"); then echo "skill differs: $n"; fi
-  done
-fi
-exit "$bad"
+python3 -B - "$here" "${CLAUDE_DIR:-$HOME/.claude}" "$HOME" "${1:-}" <<'PY'
+import os
+from fnmatch import fnmatchcase
+from pathlib import Path
+import sys
+
+repo, installed = map(Path, sys.argv[1:3])
+home = os.fsencode(sys.argv[3])
+quiet = sys.argv[4] == "--quiet"
+helpers = ("copy_repo.py", "grade", "grader.md", "ledger.py", "test_ledger.py",
+           "roles.md", "SMOKE.md")
+
+
+def compare(source, destination, kind, name, normalize=False):
+    if not destination.is_file():
+        print(f"{kind} missing: {name}")
+        return True
+    expected, actual = source.read_bytes(), destination.read_bytes()
+    if normalize and home:
+        expected = expected.replace(home, b"$HOME")
+        actual = actual.replace(home, b"$HOME")
+    if actual != expected:
+        print(f"{kind} differs: {name}")
+        return True
+    return False
+
+
+drift = False
+for hook in sorted((repo / "hooks").iterdir()):
+    if hook.is_file() and hook.suffix in {".py", ".sh"}:
+        drift |= compare(hook, installed / "hooks" / hook.name, "hook", hook.name, normalize=True)
+
+for name in helpers:
+    drift |= compare(repo / "scripts" / name, installed / "orchestrate" / name,
+                     "helper", name)
+
+for agent in sorted((installed / "agents").glob("*.md")):
+    if agent.is_file() and not (repo / "agents" / agent.name).is_file():
+        print(f"agent not in repo: {agent.name}")
+
+if not quiet:
+    for agent in sorted((repo / "agents").glob("*.md")):
+        compare(agent, installed / "agents" / agent.name, "agent", agent.name, normalize=True)
+    skills = repo / "skills"
+    for skill in sorted(skills.rglob("*")):
+        name = skill.relative_to(skills)
+        if len(name.parts) < 2 or any(part.startswith(".") or part == "__pycache__" for part in name.parts):
+            continue
+        if skill.is_symlink() or not skill.is_file():
+            continue
+        if any(fnmatchcase(skill.name, pattern) for pattern in ("*.pyc", "*~", "*.swp", "#*#")):
+            continue
+        compare(skill, installed / "skills" / name, "skill", name, normalize=True)
+
+sys.exit(int(drift))
+PY

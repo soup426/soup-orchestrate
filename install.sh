@@ -17,12 +17,24 @@ done
 
 claude=$HOME/.claude
 sysd=$HOME/.config/systemd/user
+shopt -u dotglob
+shopt -s globstar nullglob
 pairs=()  # "source|destination"
 for f in "$here"/agents/*.md; do pairs+=("$f|$claude/agents/$(basename "$f")"); done
-for f in "$here"/skills/*/*.md; do pairs+=("$f|$claude/skills/$(basename "$(dirname "$f")")/$(basename "$f")"); done   # SKILL.md and its reference files
+for skill in "$here"/skills/*; do
+  [ -d "$skill" ] && [ ! -L "$skill" ] || continue
+  for f in "$skill"/**; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    name=${f#"$here/skills/"}
+    case $name in __pycache__/*|*/__pycache__/*) continue ;; esac
+    case ${name##*/} in *.pyc|*~|*.swp|\#*\#) continue ;; esac
+    pairs+=("$f|$claude/skills/$name")
+  done
+done
 for f in "$here"/hooks/*.sh "$here"/hooks/*.py; do pairs+=("$f|$claude/hooks/$(basename "$f")"); done
-pairs+=("$here/scripts/write_proposals.py|$claude/orchestrate/write_proposals.py" "$here/scripts/copy_repo.py|$claude/orchestrate/copy_repo.py")
-pairs+=("$here/scripts/grade|$claude/orchestrate/grade" "$here/scripts/grader.md|$claude/orchestrate/grader.md")
+for name in copy_repo.py grade grader.md ledger.py test_ledger.py roles.md SMOKE.md; do
+  pairs+=("$here/scripts/$name|$claude/orchestrate/$name")
+done
 pairs+=("$here/systemd/orchestrate.slice|$sysd/orchestrate.slice")
 
 # Pass 1: refuse before writing anything if a different file is already there.
@@ -55,12 +67,12 @@ done
 if [ "$reload" -eq 1 ]; then
   systemctl --user daemon-reload || echo "warning: systemctl --user daemon-reload failed; the slice will not exist until it works" >&2
 fi
-# Private terms for the security agent: install the template once, never overwrite the user's list.
+# Private terms for the reviewer's public pass and the pre-public check: install the template once, never overwrite the user's list.
 terms="$claude/security/private-terms.txt"
 if [ -L "$terms" ]; then echo "warning: $terms is a symlink; not touching it" >&2
 elif [ ! -e "$terms" ]; then mkdir -p "$(dirname "$terms")" && install -m 600 "$here/templates/private-terms.txt" "$terms" && echo "installed $terms (add your own private terms)"; fi
 bwrap --ro-bind / / true 2>/dev/null || echo "warning: bubblewrap (bwrap) cannot create a sandbox here; with the sandbox hook from snippets/settings.json the read-only agents' Bash commands will fail until it can" >&2
-command -v jq >/dev/null || echo "warning: jq is not installed; the hooks need it (without it the Bash and spawn guards refuse every call and the other gates pass)" >&2
+command -v jq >/dev/null || echo "warning: jq is not installed; guest-destroy-ask.sh needs it" >&2
 
 cat <<MSG
 

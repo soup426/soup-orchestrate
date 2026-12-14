@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for deploy/inspector-shell (the forced command) and the local half of deploy/inspector-account.sh.
-# The remote half (useradd and file installs as root) is only checked on a real host: see the README, "A read-only account on your hosts".
+# The remote half (useradd and file installs as root) is only checked on a real host. See deploy/inspector-account.sh.
 R=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d) || exit 2; trap 'rm -rf "$W"' EXIT
 n=0 fails=0

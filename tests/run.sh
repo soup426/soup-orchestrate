@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# Runs every test. None of them needs a systemd session: the guard tests only pipe JSON into the hook.
+# Run each test independently and keep going after a failure.
 cd "$(dirname "$0")/.." || exit 2
 rc=0
-for t in "bash tests/test_sandbox.sh" "bash tests/test_guard.sh" "bash tests/test_gate.sh" "bash tests/test_spawn_guard.sh" "bash tests/test_bash_cap_gate.sh" "bash tests/test_remote_cmd.sh" "bash tests/test_credential_gate.sh" "bash tests/test_grafana_api_guard.sh" "bash tests/test_review_stop_gate.sh" "bash tests/test_stop_judge.sh" "bash tests/test_drift.sh" "bash tests/test_agents.sh" "bash tests/test_web_allow.sh" "bash tests/test_permission_denied_log.sh" "bash tests/test_install.sh" "bash tests/test_grade.sh" "bash tests/test_copy_repo.sh" "bash tests/test_inspector_account.sh" "python3 -I tests/test_write_proposals.py"; do
-  echo "== $t"
-  $t || rc=1
+# The glob also picks up standalone hook regressions in this directory.
+for test in tests/test_*.sh; do
+  echo "== bash $test"
+  bash "$test" || rc=1
 done
+echo "== (cd scripts && python3 -B -m unittest test_ledger.py)"
+(
+  test_home=$(mktemp -d /tmp/orchestrate-ledger-test.XXXXXX) || exit 2
+  trap 'rm -rf "$test_home"' EXIT
+  export HOME="$test_home"
+  cd scripts && python3 -B -m unittest test_ledger.py
+) || rc=1
 [ "$rc" -eq 0 ] && echo "ALL PASS" || echo "SOME FAILED"
 exit "$rc"

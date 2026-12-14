@@ -1,11 +1,26 @@
 {
-  "env": {
-    "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet",
-    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"
-  },
-  "advisorModel": "fable",
   "hooks": {
     "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/guest-destroy-ask.sh",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I $HOME/.claude/hooks/credential_gate.py",
+            "timeout": 10
+          }
+        ]
+      },
       {
         "matcher": "Bash|Read|Grep|Glob",
         "hooks": [
@@ -16,14 +31,13 @@
             "onFailure": "block"
           }
         ]
-      }
-    ],
-    "PermissionDenied": [
+      },
       {
+        "matcher": "Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$HOME/.claude/hooks/permission_denied_log.py\"",
+            "command": "if grep -qE '\"command\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]|\\\\.)*(--no-(verify|gpg-sign)([^a-zA-Z-]|$)|commit([^\"\\\\;&|]|\\\\.)*([[:space:]]|\\\\[tn])-[a-zA-Z]*n([^a-zA-Z-]|$))'; then echo 'BLOCKED: --no-verify and --no-gpg-sign flags are not allowed. Run the commit without bypass flags so that pre-commit hooks execute properly.' >&2; exit 2; fi",
             "timeout": 5
           }
         ]

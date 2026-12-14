@@ -1,6 +1,7 @@
-# Shared memory budget for all capped test/build runs from Claude sessions and orchestrate agents.
-# Per-run caps (-p MemoryMax=6G) still apply inside it; going over this total kills runs in the slice, never the terminal.
-# Sized for a 32 GB machine. To change it, edit MemoryMax/MemorySwapMax here, then see the README ("Changing the memory numbers").
+# Shared memory budget for heavy test, build and scan runs from Claude sessions (orchestrate v2, 2026-12-13).
+# No per-run limits: one run may use the whole budget. MemoryHigh slows the slice before MemoryMax kills inside it,
+# never the terminal. Run heavy jobs one at a time.
 [Slice]
+MemoryHigh=11G
 MemoryMax=14G
 MemorySwapMax=2G

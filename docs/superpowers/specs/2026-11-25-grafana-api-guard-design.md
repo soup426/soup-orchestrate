@@ -11,7 +11,7 @@ allow-list regex given as its argument. Non-goals: guarding the main session, ot
 GET-only in read-only mode, but the hook still checks). Anti-goal: an allow-list in the public repo that names a
 user's datasources; the regex lives in the user's private agent file.
 
-**Approaches.** (a) Frontmatter hook with the regex as its argument: chosen, the same pattern as agent-report-gate.
+**Approaches.** (a) Frontmatter hook with the regex as its argument: chosen.
 (b) ssh plus curl to the datasource on its host: needs a new login on the host. (c) A wrapper MCP server: far more code.
 
 **Design.** `hooks/grafana_api_guard.py <regex>`, run as `python3 -I`. It denies (PreToolUse `permissionDecision: deny`

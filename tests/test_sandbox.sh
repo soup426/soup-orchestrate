@@ -4,7 +4,7 @@
 # Needs bubblewrap with user namespaces; without it the suite prints SKIP and passes (CI sets REQUIRE_SANDBOX=1, which turns the skip into a failure).
 H=${1:-$(cd "$(dirname "$0")/.." && pwd)/hooks/sandbox_wrap.py}
 command -v jq >/dev/null || { echo "jq required"; exit 2; }
-bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net true 2>/dev/null || { echo "sandbox: SKIP (bubblewrap cannot create the required namespaces here)"; [ -z "${REQUIRE_SANDBOX:-}" ]; exit; }   # CI sets REQUIRE_SANDBOX=1: a skip there is a failure
+bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net true 2>/tmp/bwrap-probe.err || { echo "sandbox: SKIP (bubblewrap cannot create the required namespaces here: $(head -c 200 /tmp/bwrap-probe.err))"; [ -z "${REQUIRE_SANDBOX:-}" ]; exit; }   # CI sets REQUIRE_SANDBOX=1: a skip there is a failure
 # The hook masks /tmp. Expose a throwaway home through /mnt in a private mount
 # namespace so the inner sandbox can exercise the normal read-only home mounts.
 if [ "${1:-}" != --fixture-home ]; then

@@ -22,7 +22,7 @@ A proposal is worth making only if it carries a specific, checkable fact that co
 
 Drop anything that:
 - happened once and will not recur
-- is already in a skill, CLAUDE.md, or a memory file (grep `~/.claude/skills`, `~/.claude/CLAUDE.md` and `~/Documents/Notes/Claude/memory/`)
+- is already in a skill, CLAUDE.md, or a memory file (grep `~/.claude/skills`, `~/.claude/CLAUDE.md` and the whole hub `~/Documents/Notes/Claude/`, which holds Runbooks, Checks, Tools and memory). Many skills are now pointers to a hub runbook: an edit to one keeps the skill name as `target` and describes the change to the runbook page (the writer adds `apply-to: <page>`)
 - duplicates a proposal already waiting, applied or rejected: read the `# ` titles in `~/.claude/curator/candidates/*.md`, `candidates/applied/*.md` and `candidates/rejected/*.md`. A rejected idea is never proposed again.
 
 Prefer an edit to an existing skill over a new skill. At most three proposals. Zero is a normal outcome: say so and stop.

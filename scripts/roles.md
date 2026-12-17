@@ -1,6 +1,6 @@
 # Orchestrate roles
 
-Checked: 2026-12-14 (orchestrator_capabilities, plus web benchmarks in ~/.local/state/orchestrate/redesign/features-*.md)
+Checked: 2026-12-17 (orchestrator_capabilities, plus web benchmarks in ~/.local/state/orchestrate/redesign/features-*.md)
 
 Refresh when a delegate_task fails on an unknown model or option, the user names a new model, or today's date is more than 60 days after Checked: run orchestrator_capabilities, update the rows, set Checked, continue. No benchmark tasks. Tune from ~/.local/state/orchestrate/outcomes.tsv (races there are head-to-head data).
 
@@ -12,7 +12,7 @@ Probed 2026-12-13: Codex and Antigravity children can write ~/Projects (so copie
 
 | Role | providerInstanceId | model | effort | Fallback (different provider first) |
 |---|---|---|---|---|
-| Coder (race side A) | codex | gpt-6.3-astra (TRIAL from 2026-12-14: next ~5 coder jobs, note `trial-6.3` in outcomes; then compare with gpt-6.2-sol medium's 11/14 passes and Codex limit hits, keep the winner, drop this note) | medium | antigravity gemini-4-hydrogen high, then claudeAgent claude-sonnet-5-5 high |
+| Coder (race side A) | codex | gpt-6.3-astra (trial closed 2026-12-17: 11/11 coder passes vs gpt-6.2-sol's 11/14; kept, sample is small) | medium | antigravity gemini-4-hydrogen high, then claudeAgent claude-sonnet-5-5 high |
 | Coder, wide or big context (race side B) | antigravity | gemini-4-hydrogen | high | codex gpt-6.2-sol medium, then claudeAgent claude-sonnet-5-5 high |
 | Hard bug, tricky algorithm (race side A) | codex | gpt-6.3-astra | high | antigravity gemini-4-hydrogen xhigh, then claudeAgent claude-sonnet-5-5 high |
 | Hard bug (race side B) | antigravity | gemini-4-hydrogen | xhigh | codex gpt-6.3-astra high |
